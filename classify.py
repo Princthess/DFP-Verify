@@ -5,8 +5,10 @@ VERIFIED dataset.
 own vs reused, in priority order:
   1a. ORCID overlap - a dataset creator's ORCID is one of the paper authors' ORCIDs -> own.
       (No overlap proves nothing -- not every author has an ORCID -- so it falls through to 1b.)
-  1b. creator name overlap (deterministic) - dataset's DataCite creator surnames found in the
-      paper's first page. Catches LLM mistakes.
+  1b. creator name overlap - a dataset's DataCite creator surname found as a whole word on the
+      paper's first page, AND a second signal: 2+ different creators match, the id is in the data
+      statement, an own-verb, or the LLM says the authors created it. One surname alone can be a
+      namesake (D-039). Named creators, none of them on the first page -> reused.
   2. own-verb in the evidence/DAS sentence ("we submitted/deposited ...")
   3. the LLM's created_by_authors judgment (carried from the detect stage)
   4. in-text location (references-only -> reused)
@@ -189,6 +191,11 @@ def _das_window(ident, das_text):
     i = das.lower().find((ident or "").lower())
     return das[max(0, i - 160):i + 60] if i >= 0 else ""
 
+def _name_in(surname, header):
+    """Surname as a whole word in the paper's first page: "tan" must not match "constantly". PDF text
+    often glues the ORCID icon ("iD") or a footnote number onto a name ("serghiouid1,2"); both allowed."""
+    return re.search(r"(?<![^\W\d_])" + re.escape(surname) + r"(?:id)?(?![^\W\d_])", header) is not None
+
 def classify(cand, dataset_creators, paper_header, das_text="", found_in="",
              dataset_orcids=(), paper_orcids=(), access=""):
     """paper_header: the paper's first-page text (author block). das_text: optional DAS text.
@@ -199,17 +206,24 @@ def classify(cand, dataset_creators, paper_header, das_text="", found_in="",
     dc  = [s for s in (dataset_creators or []) if len(s) >= 3]
     ctx = cand.get("evidence") or _das_window(cand.get("identifier", ""), das_text)
     orcid_hit = bool(set(dataset_orcids or ()) & set(paper_orcids or ()))
-    overlap  = ("own" if any(s in hdr for s in dc) else "reused") if (dc and hdr) else None
+    names    = {s for s in dc if _name_in(s, hdr)} if hdr else set()
+    name_hit = bool(names)
+    own_verb = bool(ctx and OWN_VERBS.search(ctx) and not REUSE_CUE.search(ctx))
     flag     = cand.get("created_by_authors")
     flag_sig = "own" if flag is True else ("reused" if flag is False else None)
     # --- provenance: deterministic signals only, in priority order; never a guess.
     if orcid_hit:                                      # same person, by ORCID -- strongest signal
         prov, by = "own", "orcid-overlap"
-    elif overlap:                                      # DataCite creators vs the paper's authors ==
-        prov, by = overlap, "creator-overlap"          # authoritative; nothing overrides it.
-    else:                                              # no creator metadata (e.g. accessions) -> ladder
+    elif name_hit and (len(names) >= 2 or found_in == "das" or own_verb or flag is True):
+        # one shared surname can be a namesake, or an organisation name matching a word ("Research")
+        # (user, 2026-11-26, D-039). It counts with a second signal: two or more different creators are
+        # authors, the id is in the data statement, "we deposited", or the LLM says the authors made it
+        prov, by = "own", "creator-overlap"
+    elif dc and hdr and not name_hit:                  # named creators, none of them an author: others' data
+        prov, by = "reused", "creator-overlap"
+    else:                                              # no ORCID / name match without backing -> ladder
         # own-verb on ctx (= DFP's evidence sentence, else the DAS window): "we submitted/deposited".
-        if   ctx and OWN_VERBS.search(ctx) and not REUSE_CUE.search(ctx):
+        if   own_verb:
             prov, by = "own", "own-verb"
         elif flag_sig:                                 prov, by = flag_sig, "dfp-flag"
         elif found_in == "references":                 prov, by = "reused", "location"

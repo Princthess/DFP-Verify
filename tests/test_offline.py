@@ -186,6 +186,38 @@ class VerdictRules(unittest.TestCase):
         self.assertEqual(self.label(), "no data found")
 
 
+class OwnOrReused(unittest.TestCase):
+    """Own data by name only with a second signal (D-039); ORCID alone is enough."""
+    HDR = "Rain can be monitored constantly. A. Berg, Stylianos Serghiouid1,2, C. Lind. Chalmers"
+
+    def prov(self, creators, **kw):
+        cand = {"identifier": "10.1/x", "verdict": "data-verified", **kw.pop("cand", {})}
+        return classify.classify(cand, creators, self.HDR, **kw)[0]
+
+    def test_surname_inside_another_word_is_not_a_match(self):
+        self.assertFalse(classify._name_in("tan", self.HDR.lower()))       # "constantly"
+        self.assertTrue(classify._name_in("serghiou", self.HDR.lower()))   # ORCID "iD" + footnote glued on
+
+    def test_surname_with_id_in_data_statement_is_own(self):
+        self.assertEqual(self.prov(["berg"], found_in="das"), "own")
+
+    def test_surname_alone_is_not_own(self):
+        self.assertEqual(self.prov(["berg"], found_in="body"), "unknown")
+
+    def test_surname_with_llm_saying_authors_made_it_is_own(self):
+        self.assertEqual(self.prov(["berg"], found_in="body", cand={"created_by_authors": True}), "own")
+
+    def test_two_different_creators_among_authors_is_own(self):
+        self.assertEqual(self.prov(["berg", "lind"], found_in="references"), "own")
+
+    def test_creators_none_of_them_authors_is_reused(self):
+        self.assertEqual(self.prov(["tan", "smith"], found_in="body"), "reused")
+
+    def test_orcid_alone_is_own(self):
+        o = "0000-0002-1825-0097"
+        self.assertEqual(self.prov([], found_in="body", dataset_orcids=[o], paper_orcids=[o]), "own")
+
+
 class _Resp:
     """A stand-in HTTP answer, so registry failures can be tested without internet."""
     def __init__(self, status, body=None): self.status_code, self._b = status, body or {}
