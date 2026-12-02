@@ -21,7 +21,7 @@ Public API:
   format_subjects(subjects, cache) -> str   (one dataset's subjects, for per_dataset.csv)
 """
 import json, os, re, time
-from net import S                # shared HTTP session (User-Agent with contact address)
+from net import S, failed, save_json   # shared HTTP session (User-Agent with contact address)
 XSEARCH  = "https://libris.kb.se/xsearch"
 OAIPMH   = "https://api.libris.kb.se/swepub/oaipmh/"
 SUBJECTS = "https://bibliometri.swepub.kb.se/api/v1/info/research-subjects"
@@ -34,7 +34,7 @@ class FieldCache:
             try: self.d = json.load(open(path, encoding="utf-8"))
             except Exception: self.d = {}
     def save(self):
-        json.dump(self.d, open(self.path, "w", encoding="utf-8"), ensure_ascii=False)
+        save_json(self.path, self.d)
 
     def ssif(self):
         """{code: English name} for every SSIF level (1, 3 and 5 digits), from Swepub."""
@@ -64,12 +64,14 @@ class FieldCache:
                     oai = rec.get("identifier", "").split("swepub:", 1)[-1]
                     x = S.get(OAIPMH, params={"verb": "GetRecord", "metadataPrefix": "swepub_mods",
                                               "identifier": oai}, timeout=30).text
-                    if "anubis" in x.lower(): return []      # bot check page -- don't cache, retry later
+                    if "anubis" in x.lower():                 # bot check page -- don't cache, retry later
+                        failed(f"Swepub {doi}: bot check"); return []
                     codes = set(re.findall(r'<classification authority="ssif">\s*(\d{1,5})\s*<', x))
                     codes |= set(re.findall(r'authority="uka\.se"[^>]*xlink:href="(\d{1,5})"', x))
                     for c in codes: counts[c] = counts.get(c, 0) + 1
                     time.sleep(0.1)
-            except Exception:
+            except Exception as e:
+                failed(f"Swepub {doi}: {type(e).__name__}")
                 return []                                     # network error: don't cache
             self.d[k] = sorted(counts, key=lambda c: (-counts[c], c))
         return self.d[k]

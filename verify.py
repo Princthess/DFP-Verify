@@ -15,7 +15,7 @@ Public API:
 """
 import json, os, re, time
 from patterns import ACC_ROUTES   # (archive, anchored regex, check-kind) -- shared with detection
-from net import S, failed         # shared HTTP session; "no answer" bookkeeping
+from net import S, failed, pmap, save_json   # shared HTTP session; "no answer" bookkeeping
 
 DATA_TYPES = {"dataset", "software", "collection"}
 
@@ -122,16 +122,19 @@ def verify_candidates(cands, cache_path=".verify_cache.json", progress=True):
     uniq = set(as_written)
     todo = [k for k in uniq if (k[0] + "|" + k[1]) not in cache or _retry(cache[k[0] + "|" + k[1]])]
     if progress: print(f"  verify: {len(uniq)} unique, {len(cache)} cached, {len(todo)} to check")
-    fresh = {}
-    for i, (kind, ident) in enumerate(todo, 1):
-        fresh[kind + "|" + ident] = _verify_one(as_written[(kind, ident)], kind)
-        if progress and i % 50 == 0: print(f"    {i}/{len(todo)}")
     # Only lasting answers are cached. "Not found" / dead / unchecked can change -- data released after
     # the paper (PRIDE, ENA embargoes), a site that was down or blocked -- so they are asked again next run.
-    cache.update({k: v for k, v in fresh.items() if not _retry(v)})
+    fresh = {}
+    def one(key):
+        kind, ident = key
+        v = _verify_one(as_written[key], kind)
+        fresh[kind + "|" + ident] = v
+        if not _retry(v): cache[kind + "|" + ident] = v
+    pmap(one, todo, label="verify" if progress else "", every=100,
+         checkpoint=lambda: save_json(cache_path, cache, indent=0))
     for k, v in fresh.items():                          # no answer: counted in the run's summary
         if v.startswith("check-error"): failed(f"verify {k}: {v}")
-    json.dump(cache, open(cache_path, "w", encoding="utf-8"), ensure_ascii=False, indent=0)
+    save_json(cache_path, cache, indent=0)
     for c in cands:
         k = c["kind"] + "|" + c["identifier"].lower()
         c["verdict"] = fresh.get(k) or cache.get(k, "unchecked")

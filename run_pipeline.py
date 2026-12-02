@@ -10,7 +10,7 @@ import os, re, csv, glob, sys
 from collections import Counter
 import config; config.load_env()   # read a local .env into os.environ before the core modules read it
 from patterns import GH_RX
-import detect_union, verify, fuse, classify, sections, registry_lookup, selfcheck, fields, statements
+import detect_union, verify, fuse, classify, sections, registry_lookup, selfcheck, fields, statements, net
 
 # ----------------------------------- CONFIG -----------------------------------
 TEXT_DIR   = r"path/to/paper_txt"            # folder of per-paper .txt (the regex detector's input)
@@ -108,7 +108,7 @@ def read_llm_output(dfp_csv):
         if pd and p not in paper_doi: paper_doi[p] = pd
         if p not in paper_meta:
             paper_meta[p] = {k: (r.get(k) or "") for k in
-                             ("file", "paper_doi", "das_found", "ocr_page_count")}
+                             ("file", "paper_doi", "das_found", "ocr_page_count", "openalex_id")}
     return dfp_by, paper_doi, paper_meta
 
 
@@ -182,20 +182,43 @@ def add_registry_links(per_paper, all_cands, paper_doi, paper_meta, papers):
     reg = registry_lookup.RegistryCache(os.path.join(HERE, ".registry_cache.json"))
     doi_stat, reg_stat, orcids = Counter(), Counter(), {}
     pdfs = selfcheck.pdf_index(os.environ.get("DV_PDF_DIR"))   # optional: only to explain broken ids
+    # No DOI in the LLM output but an OpenAlex work id: ask OpenAlex for the DOI (exact, by id). It is a
+    # hint only -- like any DOI it must match the paper's first page (check_paper_doi).
+    no_doi = [p for p in per_paper if not paper_doi.get(p) and paper_meta.get(p, {}).get("openalex_id")]
+    hints = dict(zip(no_doi, net.pmap(lambda p: reg.openalex_doi(paper_meta[p]["openalex_id"]), no_doi,
+                                      label="OpenAlex DOI", checkpoint=reg.save)))
+    if no_doi:
+        print(f"  no DOI in the LLM output: {len(no_doi)} papers, OpenAlex has one for "
+              f"{sum(1 for h in hints.values() if h)}")
+    # Crossref ORCIDs 50 papers per request; the rest of each paper's lookups run a few papers at a time
+    reg.prefetch_orcids([paper_doi.get(p) or hints.get(p, "") for p in per_paper])
+    reg.save()
+
+    def lookup(p):
+        """Everything this step asks the registries about one paper (no changes to the paper's data)."""
+        doi, st = registry_lookup.check_paper_doi(paper_doi.get(p, ""), papers.get(p, {}).get("head", ""),
+                                                  reg, hint=hints.get(p, ""))
+        if st == "unconfirmed" or not doi:
+            return doi, st, None
+        return doi, st, {"year": reg.year(doi),            # publication year (trends over time)
+                         "journal": reg.journal(doi),      # journal name
+                         "publisher": reg.publisher(doi),  # publisher (policies and DAS templates are per publisher)
+                         "orcids": reg.paper_orcids(doi),  # paper authors' ORCIDs (own/reused, step 1a)
+                         "links": registry_lookup.reverse_links(doi, reg)}
+    found = dict(zip(per_paper, net.pmap(lookup, list(per_paper), label="papers", checkpoint=reg.save)))
+
     for p, cands in per_paper.items():
         pm = paper_meta.setdefault(p, {})
         pp = papers.get(p, {})
-        doi, st = registry_lookup.check_paper_doi(paper_doi.get(p, ""), pp.get("head", ""), reg)
+        doi, st, got = found[p]
         pm["dv_paper_doi"], pm["doi_status"] = doi, st
         doi_stat[st] += 1
-        if st == "unconfirmed" or not doi:
+        if got is None:
             continue
-        pm["year"] = reg.year(doi)                     # publication year (trends over time)
-        pm["journal"] = reg.journal(doi)               # journal name
-        pm["publisher"] = reg.publisher(doi)           # publisher (policies and DAS templates are per publisher)
-        orcids[p] = reg.paper_orcids(doi)              # paper authors' ORCIDs (own/reused, step 1a)
+        pm["year"], pm["journal"], pm["publisher"] = got["year"], got["journal"], got["publisher"]
+        orcids[p] = got["orcids"]
         ntext_lc, bounds = pp.get("text_lc", ""), pp.get("bounds", {})
-        added = registry_lookup.attach(cands, registry_lookup.reverse_links(doi, reg), text_lc=ntext_lc)
+        added = registry_lookup.attach(cands, got["links"], text_lc=ntext_lc)
         for c in added:                                # landing-page citations: locate them like any id
             if c.get("_probe"):
                 primary, alllab = sections.locate(sections.find_positions(ntext_lc, c["_probe"]), bounds)
@@ -221,12 +244,17 @@ def add_fields(per_paper, paper_meta, fc):
     -- from the checked paper DOI only. Skipped with DV_FIELDS=off (field and work_type stay empty)."""
     print("STAGE 2d field (Swepub SSIF, else automatic SSIF, else OpenAlex):")
     fstat = Counter()
+    def lookup(p):
+        pm = paper_meta.get(p, {})
+        ok = pm.get("doi_status") in ("confirmed", "corrected", "found")
+        doi = pm.get("dv_paper_doi") if ok else ""
+        return fields.paper_field(doi, fc), (fc.work_type(doi) if ok else "")   # OpenAlex: article, review ...
+    got = dict(zip(per_paper, net.pmap(lookup, list(per_paper), label="fields", checkpoint=fc.save)))
     for p in per_paper:
         pm = paper_meta.setdefault(p, {})
-        ok = pm.get("doi_status") in ("confirmed", "corrected", "found")
-        pm.update(fields.paper_field(pm.get("dv_paper_doi") if ok else "", fc))
+        pm.update(got[p][0])
         fstat[pm.get("field_source") or "none"] += 1
-        pm["work_type"] = fc.work_type(pm["dv_paper_doi"]) if ok else ""   # OpenAlex: article, review ...
+        pm["work_type"] = got[p][1]
     print("  " + " | ".join(f"{k}:{v}" for k, v in fstat.most_common()))
 
 
@@ -272,6 +300,7 @@ def label_datasets(per_paper, papers, orcids):
                         and not SAYS_DATA.search(c.get("evidence") or "")):
                     c["status"] = "software"
                 n += 1
+                if n % 200 == 0: meta.save()          # keep what was looked up if the run stops
     # Zenodo: which community holds each own dataset ("slug: title"). "Ours" is decided in the report by
     # the organisation's name (DV_ORG_NAME) in the community title -- no list of communities to keep.
     for cands in per_paper.values():

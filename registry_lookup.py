@@ -22,14 +22,16 @@ Per paper it:
 
 Public API:
   RegistryCache(path)                    -- disk cache (titles + reverse lookups)
-  check_paper_doi(doi, head, cache)      -> (doi, status)  status: confirmed / corrected / unconfirmed
+  check_paper_doi(doi, head, cache, hint="") -> (doi, status)  status: confirmed / corrected / found / unconfirmed
+  cache.prefetch_orcids(dois)            -- Crossref ORCIDs, 50 papers per request
+  cache.openalex_doi(work_id)            -> the DOI OpenAlex has for a work id
   reverse_links(doi, cache)              -> [link dicts]
   attach(cands, links)                   -> mutates cands in place, returns the new candidates
 """
 import json, os, re, time
 from urllib.parse import urlparse
 from patterns import DOI_RX, clean_doi
-from net import S, transient, failed   # shared HTTP session; "no answer" bookkeeping
+from net import S, transient, failed, pmap, save_json   # shared HTTP session; "no answer" bookkeeping
 DATA_TYPES   = {"dataset", "software", "collection"}            # same set as verify.py
 VERSION_RELS = {"hasversion", "isversionof", "isnewversionof", "ispreviousversionof"}
 VERDICT      = "data-verified (DataCite link)"
@@ -72,57 +74,58 @@ class RegistryCache:
             try: self.d = json.load(open(path, encoding="utf-8"))
             except Exception: self.d = {}
     def save(self):
-        json.dump(self.d, open(self.path, "w", encoding="utf-8"), ensure_ascii=False)
+        save_json(self.path, self.d)
+
+    def _csl(self, doi):
+        """One doi.org request (CSL JSON) fills title, year, journal and publisher together -- they used to
+        be four requests for the same record. Keys already cached are kept as they are. Only lasting
+        answers are cached: 200, and 404/410 (no such DOI: empty title). Rate limit / server error /
+        network: nothing cached, asked again next run."""
+        d = doi.lower()
+        try:
+            r = S.get("https://doi.org/" + doi, headers={"Accept": "application/vnd.citationstyles.csl+json"},
+                      timeout=15, allow_redirects=True)
+        except Exception:
+            return
+        if r.status_code in (404, 410):
+            self.d.setdefault("title|" + d, "")
+            return
+        if r.status_code != 200:
+            return
+        try:
+            j = r.json()
+        except ValueError:
+            return
+        t = j.get("title", "")
+        if isinstance(t, list): t = t[0] if t else ""
+        # markup in titles ("VO<mml:math ...>x</mml:math>/TiO2") would break the word match
+        self.d.setdefault("title|" + d, re.sub(r"<[^>]+>", "", t or ""))
+        # year: CSL `issued` (Crossref and DataCite alike)
+        parts = (j.get("issued") or j.get("published-print") or j.get("published-online") or {}).get("date-parts") or [[]]
+        self.d.setdefault("year|" + d, str(parts[0][0]) if parts and parts[0] and parts[0][0] else "")
+        # journal (or other container); '' for reports, preprints and the like
+        c = j.get("container-title") or ""
+        self.d.setdefault("journal|" + d, (c[0] if isinstance(c, list) and c else c if isinstance(c, str) else "").strip())
+        self.d.setdefault("publisher|" + d, (j.get("publisher") or "").strip())
+
+    def _get(self, field, doi):
+        k = field + "|" + doi.lower()
+        if k not in self.d:
+            self._csl(doi)
+        return self.d.get(k, "")
 
     def title(self, doi):
-        k = "title|" + doi.lower()
-        if k not in self.d:
-            try:
-                r = S.get("https://doi.org/" + doi, headers={"Accept": "application/vnd.citationstyles.csl+json"},
-                          timeout=15, allow_redirects=True)
-                if r.status_code not in (200, 404, 410):        # rate limit / server error: ask again next run
-                    return ""
-                t = r.json().get("title", "") if r.status_code == 200 else ""
-                if isinstance(t, list): t = t[0] if t else ""
-                # markup in titles ("VO<mml:math ...>x</mml:math>/TiO2") would break the word match
-                self.d[k] = re.sub(r"<[^>]+>", "", t or "")
-            except Exception:
-                return ""                                   # network error: don't cache, retry next run
-            time.sleep(0.05)
-        return self.d[k]
+        return self._get("title", doi)
 
     def year(self, doi):
         """Publication year from the DOI's own metadata (CSL `issued`; Crossref and DataCite alike)."""
-        k = "year|" + doi.lower()
-        if k not in self.d:
-            try:
-                r = S.get("https://doi.org/" + doi, headers={"Accept": "application/vnd.citationstyles.csl+json"},
-                          timeout=15, allow_redirects=True)
-                if r.status_code != 200: return ""
-                j = r.json()
-                parts = (j.get("issued") or j.get("published-print") or j.get("published-online") or {}).get("date-parts") or [[]]
-                self.d[k] = str(parts[0][0]) if parts and parts[0] and parts[0][0] else ""
-            except Exception:
-                return ""                                   # network error: don't cache
-            time.sleep(0.05)
-        return self.d[k]
+        return self._get("year", doi)
 
     def journal(self, doi):
         """Journal (or other container) the paper appeared in, from the DOI's own metadata (CSL
         `container-title`); '' for reports, preprints and the like."""
-        k = "journal|" + doi.lower()
-        if k not in self.d:
-            try:
-                r = S.get("https://doi.org/" + doi, headers={"Accept": "application/vnd.citationstyles.csl+json"},
-                          timeout=15, allow_redirects=True)
-                if r.status_code != 200: return ""
-                c = r.json().get("container-title") or ""
-                self.d[k] = (c[0] if isinstance(c, list) and c else c if isinstance(c, str) else "").strip()
-            except Exception:
-                return ""                                   # network error: don't cache
-            time.sleep(0.05)
         import html
-        return html.unescape(self.d[k])                     # "Antennas &amp; Propagation"
+        return html.unescape(self._get("journal", doi))     # "Antennas &amp; Propagation"
 
     def publisher(self, doi):
         """Publisher of the paper (CSL `publisher`), legal-form suffixes dropped so the same publisher
@@ -130,14 +133,9 @@ class RegistryCache:
         list of publishers (Taylor & Francis registers as "Informa UK Limited")."""
         k = "publisher|" + doi.lower()
         if k not in self.d:
-            try:
-                r = S.get("https://doi.org/" + doi, headers={"Accept": "application/vnd.citationstyles.csl+json"},
-                          timeout=15, allow_redirects=True)
-                if r.status_code != 200: return ""
-                self.d[k] = (r.json().get("publisher") or "").strip()
-            except Exception:
-                return ""                                   # network error: don't cache
-            time.sleep(0.05)
+            self._csl(doi)
+        if k not in self.d:
+            return ""
         import html
         p = html.unescape(self.d[k])
         p = re.sub(r"\s*\([A-Za-z]{2,6}\)$", "", p)        # "American Chemical Society (ACS)", "(PLoS)"
@@ -187,6 +185,42 @@ class RegistryCache:
             time.sleep(0.05)
         return self.d[k]
 
+    def prefetch_orcids(self, dois):
+        """Author ORCIDs for many papers at once: one Crossref request per 50 DOIs (filter=doi:a,doi:b,...)
+        instead of one per paper. Same record and field as paper_orcids(); DOIs Crossref does not return
+        (DataCite-registered, unknown) are left for paper_orcids() to ask one by one."""
+        todo = sorted({d.lower() for d in dois if d and "," not in d and "orcid|" + d.lower() not in self.d})
+        chunks = [todo[i:i + 50] for i in range(0, len(todo), 50)]
+        def one(chunk):
+            try:
+                r = S.get("https://api.crossref.org/works", timeout=60,
+                          params={"filter": ",".join("doi:" + d for d in chunk), "rows": 100, "select": "DOI,author"})
+                if r.status_code != 200:
+                    return                                  # each DOI is then asked alone (and counted if it fails)
+                for it in r.json()["message"]["items"]:
+                    ids = [a.get("ORCID") for a in it.get("author", [])]
+                    self.d["orcid|" + it["DOI"].lower()] = sorted({orcid(i) for i in ids if orcid(i)})
+            except Exception:
+                return
+        pmap(one, chunks, label="Crossref ORCIDs (50 per request)", every=10)
+
+    def openalex_doi(self, work_id):
+        """The DOI OpenAlex has for a work id ('W2399460123' or its URL) -> '10.x/y', '' if it has none.
+        For papers the LLM output lists with an OpenAlex id but no DOI. One free request per work
+        (OpenAlex charges only for searches and lists, not for fetching a single work)."""
+        w = (work_id or "").strip().rstrip("/").rsplit("/", 1)[-1]
+        if not re.fullmatch(r"W\d+", w, re.I): return ""
+        k = "oadoi|" + w.upper()
+        if k not in self.d:
+            try:
+                r = S.get("https://api.openalex.org/works/" + w.upper(), params={"select": "id,doi"}, timeout=30)
+            except Exception as e:
+                failed(f"OpenAlex DOI {w}: {type(e).__name__}"); return ""
+            if transient(r.status_code):
+                failed(f"OpenAlex DOI {w}: HTTP {r.status_code}"); return ""
+            self.d[k] = _bare(r.json().get("doi") or "") if r.status_code == 200 else ""
+        return self.d[k]
+
     def links(self, doi):
         k = "links2|" + doi.lower()
         if k not in self.d:
@@ -226,13 +260,15 @@ def _title_matches(title, head):
     tw = _words(title)
     return len(tw) >= 3 and len(tw & _words(head)) / len(tw) >= 0.7
 
-def check_paper_doi(doi, head, cache):
+def check_paper_doi(doi, head, cache, hint=""):
     """doi: the paper DOI we were given (may be blank/wrong). head: the paper's first-page text.
+    hint: a DOI from elsewhere when none was given (OpenAlex, from the work id in the LLM output).
     Returns (doi, status). The record's title must match the first page. Tried in order: the given
-    DOI -> DOIs printed on the first page -> a Crossref bibliographic search on the first page.
+    DOI -> the hint -> DOIs printed on the first page -> a Crossref bibliographic search on the first page.
     status: confirmed / corrected / found (none given) / unconfirmed (-> no reverse lookup)."""
     given = _bare(doi)
     tries = [given] if given else []
+    if hint and _bare(hint) not in tries: tries.append(_bare(hint))
     for m in DOI_RX.finditer(head or ""):
         d = clean_doi(m.group(0))
         if d not in tries: tries.append(d)

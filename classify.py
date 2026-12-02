@@ -25,7 +25,7 @@ import json, os, time, re
 from patterns import OWN_VERBS, REUSE_CUE   # own-provenance verbs / outside-source cues, single source
 from registry_lookup import orcid
 from fields import dataset_subjects
-from net import S, transient, failed   # shared HTTP session; "no answer" bookkeeping
+from net import S, transient, failed, save_json   # shared HTTP session; "no answer" bookkeeping
 
 class NoAnswer(Exception):
     """A registry gave no usable answer (429 / 5xx / network): ask again next run, never cache."""
@@ -163,7 +163,7 @@ class MetaCache:
         return set(self.d[k])
 
     def save(self):
-        json.dump(self.d, open(self.path, "w", encoding="utf-8"), ensure_ascii=False)
+        save_json(self.path, self.d)
 
 # NOTE: an optional LLM referee once sat here (last-resort own/reused via a local/HPC model).
 # It was tested on a 31B model over the full corpus and changed no correct call, so it was removed;
